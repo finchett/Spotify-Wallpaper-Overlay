@@ -17,6 +17,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var timer: Timer?
     private var pendingWallpaperBake: DispatchWorkItem?
     private var pendingIdleRetreat: DispatchWorkItem?
+    /// Coalesces the burst of screen-parameter notifications macOS posts while the Dock moves.
+    private var pendingScreensChange: DispatchWorkItem?
+    /// The screen layout the overlay windows were last built for.
+    private var lastScreenSignature: [String] = []
     private var standInGeneration = 0
     private var signalSources: [DispatchSourceSignal] = []
     private var desktopClickMonitor: Any?
@@ -154,6 +158,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             brightness: model.backgroundBrightness)
         overlay.setBackgroundMode(model.backgroundMode)
         overlay.rebuildForScreens()
+        lastScreenSignature = Self.screenSignature()
         // A bake interrupted by a crash was just restored; capture the real wallpaper
         // once WallpaperAgent is drawing it again.
         refreshDesktopBackgroundWhenRestored()
@@ -605,7 +610,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func quit() { NSApp.terminate(nil) }
 
+    /// What the overlay windows depend on: each display, where it sits, its scale and its
+    /// menu-bar inset. The Dock moving between displays changes only the bottom/side of
+    /// `visibleFrame`, so it leaves this unchanged.
+    private static func screenSignature() -> [String] {
+        NSScreen.screens.map { screen in
+            let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")]
+            let displayID = (number as? NSNumber)?.uint32Value ?? 0
+            let topInset = screen.frame.maxY - screen.visibleFrame.maxY
+            return "\(displayID)|\(NSStringFromRect(screen.frame))|" +
+                "\(screen.backingScaleFactor)|\(topInset)|\(screen.safeAreaInsets.top)"
+        }
+    }
+
     @objc private func screensChanged() {
+        pendingScreensChange?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.pendingScreensChange = nil
+            self?.applyScreensChange()
+        }
+        pendingScreensChange = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
+    }
+
+    private func applyScreensChange() {
+        let signature = Self.screenSignature()
+        guard signature != lastScreenSignature else {
+            // Only the Dock (or similar) moved: keep the windows and their animations.
+            overlay.reassert()
+            return
+        }
+        lastScreenSignature = signature
         pendingWallpaperBake?.cancel()
         if model.backgroundMode == .desktopWallpaper,
            wallpaperBaker.isBaked {
